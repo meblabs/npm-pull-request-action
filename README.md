@@ -169,6 +169,7 @@ The npm steps install, format, audit, lint, and test always run at the repositor
 | ---- | ----------- |
 | `prettier-changed` | `true` if Prettier changed files and an automatic commit was pushed. |
 | `audit-changed` | `true` if npm audit changed `package-lock.json` and an automatic commit was pushed. |
+| `automatic-commit-blocked` | `true` if Prettier or npm audit changed files again on top of an automatic commit of this action: the changes were discarded and nothing was pushed. |
 | `current-head-sha` | Current local `HEAD` SHA at the end of the action. |
 
 ### Output behavior
@@ -179,6 +180,7 @@ The npm steps install, format, audit, lint, and test always run at the repositor
 | npm audit creates changes only | `false` | `true` | no | no | no |
 | Prettier and npm audit both create changes | `true` | `true` | no | no | no |
 | No automatic changes | `false` | `false` | yes | yes | yes |
+| Changes on top of an automatic commit (blocked, `automatic-commit-blocked: true`) | `false` | `false` | yes | yes | yes |
 
 A downstream job should run only when:
 
@@ -434,7 +436,6 @@ This rule also stops npm from flipping the lockfile back and forth between two s
 
 If the change is kept, `audit-changed` is set to `true`.
 
-
 This remediation is intentionally limited to the lockfile. It is meant to apply compatible vulnerability fixes without changing declared dependency ranges, introducing new direct dependencies, or using `npm audit fix --force`.
 
 ### Automatic commit
@@ -450,6 +451,8 @@ The commit is pushed to the pull request branch using the configured bot identit
 The commit does **not** include `[skip ci]`.
 
 This is intentional. The next workflow execution must run on the newly pushed commit.
+
+The action never pushes an automatic commit on top of one of its own. If `HEAD` is already an automatic commit (author `bot_email`, subject above) and Prettier or npm audit change files again, the action discards the changes, writes a warning, sets `automatic-commit-blocked` to `true`, and goes on with ESLint and Jest on the current `HEAD`. So there is at most one automatic commit per push, whatever npm or Prettier do.
 
 When an automatic commit is created:
 

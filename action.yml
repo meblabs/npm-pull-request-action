@@ -60,6 +60,9 @@ outputs:
   audit-changed:
     description: "true if npm audit changed package-lock.json and an automatic commit was pushed"
     value: ${{ steps.quality_outputs.outputs.audit-changed }}
+  automatic-commit-blocked:
+    description: "true if Prettier or npm audit changed files again on top of an automatic commit of this action, so the changes were discarded and no commit was pushed"
+    value: ${{ steps.quality_outputs.outputs.automatic-commit-blocked }}
   current-head-sha:
     description: "Current local HEAD SHA at the end of the action"
     value: ${{ steps.quality_outputs.outputs.current-head-sha }}
@@ -175,14 +178,36 @@ runs:
           echo "::notice title=npm audit::npm audit fix changed package-lock.json without lowering the vulnerable packages at level ${NPM_AUDIT_LEVEL} or above (before: ${before:-unknown}, after: ${after:-unknown}). The change is discarded."
         fi
 
+    # Hard stop against loops of automatic commits, whatever npm or Prettier do:
+    # the action never pushes an automatic commit on top of one of its own.
     - if: ${{ steps.prettier.outputs.changes == 'true' || steps.audit.outputs.changes == 'true' }}
+      name: Check for a previous automatic commit
+      id: guard
+      shell: bash
+      env:
+        BOT_EMAIL: ${{ inputs.bot_email }}
+        AUTOMATIC_COMMIT_MESSAGE: "chore: apply automatic formatting and lockfile fixes"
+      run: |
+        set -euo pipefail
+
+        if [[ "$(git log -1 --format=%ae)" == "$BOT_EMAIL" && "$(git log -1 --format=%s)" == "$AUTOMATIC_COMMIT_MESSAGE" ]]; then
+          git checkout -- .
+          echo "blocked=true" >> "$GITHUB_OUTPUT"
+          echo "::warning title=Automatic fixes did not converge::HEAD $(git rev-parse --short HEAD) is already an automatic commit of this action, and Prettier or npm audit fix changed files again. The changes are discarded and nothing is pushed. Run npm run format and npm audit fix --package-lock-only locally until a second run changes nothing, then push the result."
+        else
+          echo "blocked=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - if: ${{ (steps.prettier.outputs.changes == 'true' || steps.audit.outputs.changes == 'true') && steps.guard.outputs.blocked != 'true' }}
       name: Commit automatic changes
+      id: commit
       shell: bash
       env:
         BOT_NAME: ${{ inputs.bot_name }}
         BOT_EMAIL: ${{ inputs.bot_email }}
         PUSH_TOKEN: ${{ inputs.token }}
         HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        AUTOMATIC_COMMIT_MESSAGE: "chore: apply automatic formatting and lockfile fixes"
       run: |
         set -euo pipefail
 
@@ -196,7 +221,7 @@ runs:
           exit 0
         fi
 
-        git commit -m "chore: apply automatic formatting and lockfile fixes"
+        git commit -m "$AUTOMATIC_COMMIT_MESSAGE"
 
         # Checkout runs with persist-credentials: false, so push with an explicit
         # token-authenticated remote. Token comes from env (masked in logs) and is
@@ -205,14 +230,16 @@ runs:
           "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
           "HEAD:${HEAD_REF}"
 
-    - if: ${{ steps.prettier.outputs.changes == 'true' || steps.audit.outputs.changes == 'true' }}
+        echo "pushed=true" >> "$GITHUB_OUTPUT"
+
+    - if: ${{ steps.commit.outputs.pushed == 'true' }}
       name: Report automatic commit
       shell: bash
       run: |
         echo "An automatic commit was pushed by this action."
         echo "Tests and downstream security checks must run in the next workflow execution on the new commit."
 
-    - if: ${{ inputs.eslint == 'true' && steps.prettier.outputs.changes != 'true' && steps.audit.outputs.changes != 'true' }}
+    - if: ${{ inputs.eslint == 'true' && steps.commit.outputs.pushed != 'true' }}
       name: Run ESLint
       id: eslint
       # reviewdog/* is not in the ref-pin allowlist, so it is hash-pinned.
@@ -232,7 +259,7 @@ runs:
         github_token: ${{ inputs.token }}
         fail_level: error
 
-    - if: ${{ inputs.test == 'true' && steps.prettier.outputs.changes != 'true' && steps.audit.outputs.changes != 'true' }}
+    - if: ${{ inputs.test == 'true' && steps.commit.outputs.pushed != 'true' }}
       name: Run Jest
       id: jest
       shell: bash
@@ -251,7 +278,7 @@ runs:
           npm run "$TEST_SCRIPT"
         fi
 
-    - if: ${{ (success() || failure()) && inputs.test == 'true' && steps.prettier.outputs.changes != 'true' && steps.audit.outputs.changes != 'true' && hashFiles('jest-results.json') != '' }}
+    - if: ${{ (success() || failure()) && inputs.test == 'true' && steps.commit.outputs.pushed != 'true' && hashFiles('jest-results.json') != '' }}
       name: Publish Jest report
       # im-open/* is not in the ref-pin allowlist, so it is hash-pinned.
       uses: im-open/process-jest-test-results@3b73b8f2a22032eb329cfe08bc68d207cf8e626a # v3.0.0
@@ -268,18 +295,27 @@ runs:
       env:
         PRETTIER_CHANGED: ${{ steps.prettier.outputs.changes }}
         AUDIT_CHANGED: ${{ steps.audit.outputs.changes }}
+        PUSHED: ${{ steps.commit.outputs.pushed }}
+        BLOCKED: ${{ steps.guard.outputs.blocked }}
         ESLINT_OUTCOME: ${{ steps.eslint.outcome }}
         JEST_OUTCOME: ${{ steps.jest.outcome }}
       run: |
         set -euo pipefail
 
-        prettier_changed="${PRETTIER_CHANGED:-false}"
-        audit_changed="${AUDIT_CHANGED:-false}"
+        # The *-changed outputs are true only when an automatic commit was pushed.
+        prettier_changed=false
+        audit_changed=false
+        if [[ "${PUSHED:-}" == "true" ]]; then
+          prettier_changed="${PRETTIER_CHANGED:-false}"
+          audit_changed="${AUDIT_CHANGED:-false}"
+        fi
+        automatic_commit_blocked="${BLOCKED:-false}"
         current_head_sha="$(git rev-parse HEAD)"
 
         {
           echo "prettier-changed=${prettier_changed}"
           echo "audit-changed=${audit_changed}"
+          echo "automatic-commit-blocked=${automatic_commit_blocked}"
           echo "current-head-sha=${current_head_sha}"
         } >> "$GITHUB_OUTPUT"
 
@@ -290,6 +326,7 @@ runs:
           echo "|---|---:|"
           echo "| Prettier changed files | ${prettier_changed} |"
           echo "| npm audit changed lockfile | ${audit_changed} |"
+          echo "| Automatic commit blocked (no convergence) | ${automatic_commit_blocked} |"
           echo "| ESLint | ${ESLINT_OUTCOME:-skipped} |"
           echo "| Tests | ${JEST_OUTCOME:-skipped} |"
           echo "| Current HEAD SHA | ${current_head_sha} |"
