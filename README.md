@@ -153,7 +153,7 @@ The npm steps install, format, audit, lint, and test always run at the repositor
 | `test-script` | string | `test` | Custom npm script for tests, for example `test:ci`. |
 | `test-args` | string | `--ci --json --outputFile=jest-results.json` | Arguments appended after `--` to the test script. Defaults to the Jest CLI flags that generate the report. Set to an empty string if your custom `test-script` does not accept these flags — the Jest report is then skipped. |
 | `audit` | boolean | `true` | Run `npm audit fix --package-lock-only` before tests and include `package-lock.json` changes in the automatic commit when needed. |
-| `audit-level` | string | `high` | Minimum npm audit level used by `npm audit fix`: `low`, `moderate`, `high`, or `critical`. |
+| `audit-level` | string | `high` | Minimum severity the lockfile fix must improve: `info`, `low`, `moderate`, `high`, or `critical`. The fix is committed only if it lowers the number of vulnerable packages at this level or above. |
 | `token` | string | — | PAT or `GITHUB_TOKEN` used for checkout, the automatic-commit push, and reviewdog pull request review comments. |
 | `github-token` | string | — | `GITHUB_TOKEN` or PAT used to publish the Jest report comment on the pull request. |
 | `checkout` | boolean | `true` | Perform `actions/checkout` inside the action. Disable if your workflow already checks out. |
@@ -428,7 +428,12 @@ If `package.json` is modified by npm audit, the action:
 - reverts `package.json` and `package-lock.json`;
 - fails the job.
 
-If `package-lock.json` changes, `audit-changed` is set to `true`.
+`npm audit fix` ignores `--audit-level`: it applies every fix it finds, whatever the severity. So the action enforces the level itself. When `package-lock.json` changes, it runs `npm audit --package-lock-only` on the lockfile before and after the fix, and keeps the change only if the number of vulnerable packages at `audit-level` or above goes down. Otherwise it discards the change and writes a notice.
+
+This rule also stops npm from flipping the lockfile back and forth between two states: a count that must go down at every automatic commit cannot come back to a state it left. It happened with npm 11.19, which may move a package down to an older version that the current advisories do not flag, and back up on the next run.
+
+If the change is kept, `audit-changed` is set to `true`.
+
 
 This remediation is intentionally limited to the lockfile. It is meant to apply compatible vulnerability fixes without changing declared dependency ranges, introducing new direct dependencies, or using `npm audit fix --force`.
 

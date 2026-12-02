@@ -27,7 +27,7 @@ inputs:
     required: false
     default: "true"
   audit-level:
-    description: "Minimum npm audit level used by npm audit fix: low, moderate, high, critical"
+    description: "Minimum severity the lockfile fix must improve: info, low, moderate, high, critical. npm audit fix applies every fix it finds whatever this level, so the change is committed only if it lowers the number of vulnerable packages at this level or above"
     required: false
     default: "high"
   token:
@@ -115,19 +115,64 @@ runs:
           exit 0
         fi
 
-        package_json_before="${RUNNER_TEMP:-/tmp}/package.json.before"
-        cp package.json "$package_json_before"
+        case "$NPM_AUDIT_LEVEL" in
+          info | low | moderate | high | critical) ;;
+          *)
+            echo "::error title=npm audit::Invalid audit-level '${NPM_AUDIT_LEVEL}': use info, low, moderate, high or critical."
+            exit 1
+            ;;
+        esac
 
+        work="${RUNNER_TEMP:-/tmp}/npm-audit-fix"
+        mkdir -p "$work"
+        cp package.json "$work/package.json.before"
+        cp package-lock.json "$work/package-lock.json.before"
+
+        # npm audit fix ignores --audit-level: it applies every fix it finds,
+        # whatever the severity. The level is enforced below instead.
         npm audit fix --package-lock-only --audit-level="${NPM_AUDIT_LEVEL}" || true
 
-        if ! cmp -s package.json "$package_json_before"; then
+        if ! cmp -s package.json "$work/package.json.before"; then
           echo "npm audit fix modified package.json. This is not allowed for automatic lockfile remediation." >&2
           git checkout -- package.json package-lock.json
           exit 1
         fi
 
-        if ! git diff --quiet -- package-lock.json; then
+        if cmp -s package-lock.json "$work/package-lock.json.before"; then
+          echo "npm audit fix left package-lock.json unchanged."
+          exit 0
+        fi
+        cp package-lock.json "$work/package-lock.json.fixed"
+
+        # Prints the number of vulnerable packages at the audit level or above
+        # for the package-lock.json in place, or nothing when npm audit fails.
+        count_at_level() {
+          npm audit --package-lock-only --json > "$work/audit.json" 2> /dev/null || true
+          node -e '
+            const fs = require("fs");
+            const [file, level] = process.argv.slice(1);
+            const order = ["info", "low", "moderate", "high", "critical"];
+            let counts;
+            try { counts = JSON.parse(fs.readFileSync(file, "utf8")).metadata.vulnerabilities; } catch { process.exit(0); }
+            if (!counts) process.exit(0);
+            const total = order.slice(order.indexOf(level)).reduce((sum, key) => sum + (counts[key] || 0), 0);
+            process.stdout.write(String(total));
+          ' "$work/audit.json" "$NPM_AUDIT_LEVEL"
+        }
+
+        after="$(count_at_level)"
+        cp "$work/package-lock.json.before" package-lock.json
+        before="$(count_at_level)"
+
+        # Keep the change only if it strictly lowers the count. A strictly
+        # decreasing count cannot come back to a state it left, so npm cannot
+        # flip the lockfile back and forth between two runs.
+        if [[ "$before" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]] && ((after < before)); then
+          cp "$work/package-lock.json.fixed" package-lock.json
+          echo "npm audit fix lowers the vulnerable packages at level ${NPM_AUDIT_LEVEL} or above from ${before} to ${after}."
           echo "changes=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::notice title=npm audit::npm audit fix changed package-lock.json without lowering the vulnerable packages at level ${NPM_AUDIT_LEVEL} or above (before: ${before:-unknown}, after: ${after:-unknown}). The change is discarded."
         fi
 
     - if: ${{ steps.prettier.outputs.changes == 'true' || steps.audit.outputs.changes == 'true' }}
